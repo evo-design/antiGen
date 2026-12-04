@@ -52,8 +52,33 @@ struct Cutoff {
     double      when = 0.0;
 };
 
+// One sequence and where it ended up, for --out-tips. A placed sequence is
+// either a leaf of its own ('a', attached) or counted against the node whose
+// allele sets it matched ('m', matched); the input tree's own tips are 'b'
+// (backbone). See NOTES s202.
+struct TipRec {
+    std::string strain;
+    double      date     = 0.0;  // decimal year
+    int32_t     dateCode = 0;    // YYYYMMDD; 0 for a backbone tip, which has none
+    int         node     = -1;   // tree node
+    char        how      = 'a';
+};
+
+// --out-genotypes / --out-tips: the genotype tree (every node of the mutation
+// tree, the childless ones included, which the examples file leaves out) and
+// each sequence's genotype. Written from the same walk as the examples, so a
+// genotype that has children has id == its EXAMPLE_ID.
+struct GenotypeOutput {
+    std::string                genotypesPath;  // empty: not written
+    std::string                tipsPath;       // empty: not written
+    const std::vector<TipRec>* placed = nullptr;  // the placed sequences; null for 'sets'
+    int                        nBackbone = 0;  // tree nodes [0, nBackbone) are the input tree's
+    bool wanted() const { return !genotypesPath.empty() || !tipsPath.empty(); }
+};
+
 // What step 4 needs beyond the tree and its sets.
 struct ExampleOptions {
+    GenotypeOutput geno;
     uint64_t    seed        = 0;
     // The cutoffs POST_CUTOFF is taken against, ascending. A record lists the
     // ones every observed date below it is at or after, as "<date>,True" lines,
@@ -93,6 +118,9 @@ struct ExampleStats {
     long long variantRoots   = 0;  // records carrying IS_VARIANT_ROOT; must be 0 or 1
     long long mutations      = 0;  // edges after the split
     int       maxEdgeMut     = 0;  // most mutations on one edge before the split
+    long long genotypes      = 0;  // rows of --out-genotypes
+    long long tips           = 0;  // rows of --out-tips
+    long long backboneTips   = 0;  // of which the input tree's own tips
 };
 
 ExampleStats writeExamples(const Tree& t, const AlleleSets& sets,

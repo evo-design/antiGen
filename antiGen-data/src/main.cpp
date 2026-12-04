@@ -120,6 +120,16 @@ const char* kUsage =
     "                     not see. Needs --variant and --post-cutoff\n"
     "  --out-msa <path>   for 'prepare' and 'place': those same sequences as a FASTA,\n"
     "                     gaps and stops included -- the alignment the matrix counts\n"
+    "  --out-genotypes <p> for 'sets' and 'place', with --out-examples: the genotype\n"
+    "                     tree, every node of the mutation tree including the\n"
+    "                     childless ones the examples leave out. A genotype with\n"
+    "                     children has id == its EXAMPLE_ID. Columns: id, parent,\n"
+    "                     mutation (from,pos,to; 0-based), has_children, n_tips\n"
+    "                     (placed sequences), n_backbone (input-tree tips),\n"
+    "                     first/last_tip, subtree_first (placed only), backbone_date\n"
+    "  --out-tips <p>     for 'sets' and 'place', with --out-examples: one row per\n"
+    "                     sequence -- strain, date, decimal date, genotype id, and\n"
+    "                     how it got there (attached, matched, backbone)\n"
     "  --out-matches <p>  for 'place': TSV of the sequences that matched a node's\n"
     "                     allele sets exactly and were counted there, not attached\n"
     "  --attach-matches   for 'place': attach those as leaves anyway, as the rule\n"
@@ -157,6 +167,8 @@ struct Options {
     std::string metadata;
     std::string prepared;
     std::string outMatches;
+    std::string outGenotypes;  // for 'sets'/'place', with --out-examples
+    std::string outTips;       // for 'sets'/'place', with --out-examples
     std::string outCounts;
     std::string outVariantCounts;  // for 'place': a directory, one matrix per cutoff
     std::string outMsa;
@@ -277,13 +289,19 @@ void reportExamples(const Tree& t, const AlleleSets& sets, const std::string& ro
 // writes the path as given; several write <path>.seed<n>, one per seed.
 void writeExamplesPerSeed(const Tree& t, const AlleleSets& sets, const std::string& rootS,
                           const Options& opt, ExampleOptions eo) {
+    auto withGeno = [&](const std::string& suffix) {
+        eo.geno.genotypesPath = opt.outGenotypes.empty() ? "" : opt.outGenotypes + suffix;
+        eo.geno.tipsPath      = opt.outTips.empty() ? "" : opt.outTips + suffix;
+    };
     if (opt.examplesSeeds.size() <= 1) {
         if (!opt.examplesSeeds.empty()) eo.seed = opt.examplesSeeds[0];
+        withGeno("");
         reportExamples(t, sets, rootS, eo, opt.outExamples);
         return;
     }
     for (uint64_t k : opt.examplesSeeds) {
         eo.seed = k;
+        withGeno(".seed" + std::to_string(k));
         reportExamples(t, sets, rootS, eo, opt.outExamples + ".seed" + std::to_string(k));
     }
 }
@@ -618,7 +636,9 @@ int runSets(const Options& opt) {
     std::printf("               is free here, so that reconstruction is not binding\n");
 
     if (!opt.outExamples.empty()) {
-        writeExamplesPerSeed(t, sets, rootS, opt, exampleOptions(opt, raw));
+        ExampleOptions eo = exampleOptions(opt, raw);
+        eo.geno.nBackbone = t.size();  // 'sets' places nothing: every node is the input's
+        writeExamplesPerSeed(t, sets, rootS, opt, eo);
     }
 
     if (!opt.outTree.empty()) {
@@ -909,7 +929,13 @@ int runPlace(const Options& opt) {
     // matrices are filled as the queue is consumed. It is the same object step 4
     // gets, built from the same arguments, so the two cannot disagree about
     // which node is the variant root or which dates the cutoffs are.
-    const ExampleOptions eo = exampleOptions(opt, raw);
+    ExampleOptions eo = exampleOptions(opt, raw);
+    // --out-genotypes / --out-tips: the input tree is nodes [0, nBackbone); every
+    // placed sequence is recorded with the node it became or matched.
+    eo.geno.nBackbone = t.size();
+    std::vector<TipRec> placedTips;
+    const bool wantTips = !opt.outGenotypes.empty() || !opt.outTips.empty();
+    eo.geno.placed = &placedTips;
 
     VariantCounts variantCounts;
     const bool    wantVariantCounts = !opt.outVariantCounts.empty();
@@ -970,6 +996,17 @@ int runPlace(const Options& opt) {
         }
         costSum += p.cost;
         ++done;
+        if (wantTips) {
+            if (p.attached >= 0)
+                placedTips.push_back({queue.rec[i].strain, decimalYear(queue.rec[i].dateCode),
+                                      queue.rec[i].dateCode, p.attached, 'a'});
+            else if (p.skipped)
+                placedTips.push_back({queue.rec[i].strain, decimalYear(queue.rec[i].dateCode),
+                                      queue.rec[i].dateCode, p.matchedNode, 'm'});
+            else
+                throw std::runtime_error("sequence " + queue.rec[i].strain +
+                                         " was neither attached nor matched");
+        }
         if (matchesFile && p.skipped) {
             std::fprintf(matchesFile, "%s\t%d\n", queue.rec[i].strain.c_str(), p.matchedNode);
         }
@@ -1207,6 +1244,10 @@ int main(int argc, char** argv) {
             ok = needValue(argc, argv, i++, "--out-examples", opt.outExamples);
         else if (a == "--out-matches")
             ok = needValue(argc, argv, i++, "--out-matches", opt.outMatches);
+        else if (a == "--out-genotypes")
+            ok = needValue(argc, argv, i++, "--out-genotypes", opt.outGenotypes);
+        else if (a == "--out-tips")
+            ok = needValue(argc, argv, i++, "--out-tips", opt.outTips);
         else if (a == "--attach-matches") opt.attachMatches = true;
         else if (a == "--no-clock")  opt.noClock = true;
         else if (a == "--keep-order") opt.keepOrder = true;
@@ -1435,6 +1476,13 @@ int main(int argc, char** argv) {
     // in it is --variant, and which matrix a sequence lands in is --post-cutoff.
     // Without either there is nothing to write, and writing nothing quietly is
     // the failure mode this whole option exists to avoid.
+    if ((!opt.outGenotypes.empty() || !opt.outTips.empty()) &&
+        (opt.outExamples.empty() || opt.postCutoffEdges ||
+         (opt.command != "sets" && opt.command != "place"))) {
+        std::fprintf(stderr, "error: --out-genotypes and --out-tips are for 'sets' and 'place', need\n"
+                             "--out-examples, and do not combine with --post-cutoff-edges\n\n%s", kUsage);
+        return 1;
+    }
     if (opt.postCutoffEdges && (opt.postCutoffs.size() != 1 || opt.outExamples.empty())) {
         std::fprintf(stderr, "error: --post-cutoff-edges needs --out-examples and exactly one "
                              "--post-cutoff\n\n%s", kUsage);

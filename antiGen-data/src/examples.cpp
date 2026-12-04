@@ -44,6 +44,127 @@ char pickFrom(AaSet s, std::mt19937_64& rng) {
     throw std::runtime_error("unreachable");
 }
 
+// One node of the split tree, for --out-genotypes.
+struct GRow {
+    long long id, parent;
+    char      from;
+    int       pos;  // 0-based; -1 at the root
+    char      to;
+    bool      hasChildren;
+    int       r;    // the resolved node, if this row is its final genotype; else -1
+};
+
+std::string isoDate(int32_t code) {
+    char buf[16];
+    std::snprintf(buf, sizeof buf, "%04d-%02d-%02d", code / 10000, (code / 100) % 100, code % 100);
+    return buf;
+}
+
+void putDate(std::FILE* f, double d) {
+    if (dated(d)) std::fprintf(f, "\t%.5f", d);
+    else std::fputs("\tNA", f);
+}
+
+// The genotype tree and each sequence's genotype. A tree node's genotype is the
+// final node of the split chain of the resolved node it collapsed into (eidOf),
+// which is the genotype that carries its full resolved sequence.
+void writeGenotypes(const Tree& t, size_t RN, const std::vector<int>& eidOf,
+                    std::vector<GRow>& rows, std::vector<long long>& gidOfR, long long nextId,
+                    const GenotypeOutput& go, ExampleStats& st) {
+    for (GRow& g : rows) {
+        if (g.id >= 0) continue;
+        g.id = nextId++;
+        if (g.r >= 0) gidOfR[static_cast<size_t>(g.r)] = g.id;
+    }
+    const size_t G = static_cast<size_t>(nextId);
+    std::vector<size_t> rowOf(G, SIZE_MAX);
+    for (size_t i = 0; i < rows.size(); ++i) rowOf[static_cast<size_t>(rows[i].id)] = i;
+    for (size_t k = 0; k < G; ++k)
+        if (rowOf[k] == SIZE_MAX)
+            throw std::runtime_error("genotype id " + std::to_string(k) + " has no row");
+    for (size_t r = 0; r < RN; ++r)
+        if (gidOfR[r] < 0) throw std::runtime_error("resolved node without a genotype");
+
+    auto genotypeOf = [&](int node) -> long long {
+        const int r = eidOf[static_cast<size_t>(node)];
+        if (r < 0) throw std::runtime_error("tree node " + std::to_string(node) + " never resolved");
+        return gidOfR[static_cast<size_t>(r)];
+    };
+
+    // Backbone tips: the input tree's labelled nodes, dated by their num_date.
+    std::vector<TipRec> backbone;
+    for (int v = 1; v < go.nBackbone; ++v)
+        for (const std::string& lab : t.labels[static_cast<size_t>(v)])
+            backbone.push_back({lab, t.date[static_cast<size_t>(v)], 0, v, 'b'});
+
+    std::vector<long long> nTips(G, 0), nBack(G, 0);
+    std::vector<double>    first(G, kNoDate), last(G, kNoDate), bbDate(G, kNoDate);
+    auto later = [](double a, double b) { return !dated(a) ? b : (!dated(b) ? a : (a > b ? a : b)); };
+    if (go.placed) {
+        for (const TipRec& tr : *go.placed) {
+            const size_t g = static_cast<size_t>(genotypeOf(tr.node));
+            ++nTips[g];
+            first[g] = earlier(first[g], tr.date);
+            last[g]  = later(last[g], tr.date);
+        }
+    }
+    for (const TipRec& tr : backbone) ++nBack[static_cast<size_t>(genotypeOf(tr.node))];
+    // The earliest input-tree num_date among the nodes collapsed into a genotype:
+    // an inference, and a starting value for its emergence time only.
+    for (int v = 0; v < go.nBackbone; ++v) {
+        const size_t g = static_cast<size_t>(genotypeOf(v));
+        bbDate[g] = earlier(bbDate[g], t.date[static_cast<size_t>(v)]);
+    }
+    // Earliest placed-sequence date in each subtree; ids are parent < child.
+    std::vector<double> sub(first);
+    for (size_t k = G; k-- > 1;) {
+        const long long p = rows[rowOf[k]].parent;
+        if (p >= 0) sub[static_cast<size_t>(p)] = earlier(sub[static_cast<size_t>(p)], sub[k]);
+    }
+
+    if (!go.genotypesPath.empty()) {
+        std::FILE* f = std::fopen(go.genotypesPath.c_str(), "wb");
+        if (!f) throw std::runtime_error("cannot write " + go.genotypesPath);
+        std::fputs("#genotype_id\tparent_id\tmutation\thas_children\tn_tips\tn_backbone\t"
+                   "first_tip\tlast_tip\tsubtree_first\tbackbone_date\n", f);
+        for (size_t k = 0; k < G; ++k) {
+            const GRow& g = rows[rowOf[k]];
+            if (g.parent < 0) std::fprintf(f, "%lld\tNone\tNone", g.id);
+            else std::fprintf(f, "%lld\t%lld\t%c,%d,%c", g.id, g.parent, g.from, g.pos, g.to);
+            std::fprintf(f, "\t%d\t%lld\t%lld", g.hasChildren ? 1 : 0, nTips[k], nBack[k]);
+            putDate(f, first[k]);
+            putDate(f, last[k]);
+            putDate(f, sub[k]);
+            putDate(f, bbDate[k]);
+            std::fputc('\n', f);
+        }
+        if (std::ferror(f)) throw std::runtime_error("write failed: " + go.genotypesPath);
+        std::fclose(f);
+        std::printf("wrote        : %s (%zu genotypes)\n", go.genotypesPath.c_str(), G);
+    }
+    st.genotypes = static_cast<long long>(G);
+
+    if (!go.tipsPath.empty()) {
+        std::FILE* f = std::fopen(go.tipsPath.c_str(), "wb");
+        if (!f) throw std::runtime_error("cannot write " + go.tipsPath);
+        std::fputs("#strain\tdate\tdate_decimal\tgenotype_id\thow\n", f);
+        auto put = [&](const TipRec& tr) {
+            const char* how = tr.how == 'a' ? "attached" : (tr.how == 'm' ? "matched" : "backbone");
+            std::fprintf(f, "%s\t%s", tr.strain.c_str(), tr.dateCode ? isoDate(tr.dateCode).c_str() : "NA");
+            putDate(f, tr.date);
+            std::fprintf(f, "\t%lld\t%s\n", genotypeOf(tr.node), how);
+            ++st.tips;
+        };
+        if (go.placed) for (const TipRec& tr : *go.placed) put(tr);
+        for (const TipRec& tr : backbone) put(tr);
+        st.backboneTips = static_cast<long long>(backbone.size());
+        if (std::ferror(f)) throw std::runtime_error("write failed: " + go.tipsPath);
+        std::fclose(f);
+        std::printf("wrote        : %s (%lld sequences, %lld of them backbone tips)\n",
+                    go.tipsPath.c_str(), st.tips, st.backboneTips);
+    }
+}
+
 }  // namespace
 
 ExampleStats writeExamples(const Tree& t, const AlleleSets& sets, const std::string& rootSeq,
@@ -410,6 +531,16 @@ ExampleStats writeExamples(const Tree& t, const AlleleSets& sets, const std::str
     // it. Nothing becomes unrecoverable -- its sequence is its parent's with the
     // mutation the parent already lists applied. The root goes the same way if it
     // has no children, which only happens on a tree with no mutations at all.
+    // --out-genotypes: every node of the split tree, one row each. A node with
+    // children is the record just written and shares its id; a childless one is
+    // numbered after the walk (id -1 until then), so ids stay those of the
+    // examples file and a parent's id is always below its child's.
+    const bool         wantGeno = opt.geno.wanted();
+    std::vector<GRow>   grows;
+    std::vector<long long> gidOfR(wantGeno ? RN : 0, -1);
+    if (wantGeno && opt.byEdge)
+        throw std::runtime_error("--out-genotypes/--out-tips do not apply to --post-cutoff-edges");
+
     std::vector<ResMut> kept;
     long long           edgeId = 0;
     auto emit = [&](long long id, long long parentId, const ResMut* fromParent, char fromAa,
@@ -434,6 +565,10 @@ ExampleStats writeExamples(const Tree& t, const AlleleSets& sets, const std::str
     } else {
         rootId = nextId++;
         emit(rootId, -1, nullptr, 0, rootHeads, R.children[0], rMin[0], rDesc[0], rIsRoot[0]);
+    }
+    if (wantGeno) {
+        grows.push_back({rootId, -1, 0, -1, 0, !rootHeads.empty(), 0});
+        gidOfR[0] = rootId;
     }
     wstack.push_back({0, rootId, 0, 0});
 
@@ -472,6 +607,8 @@ ExampleStats writeExamples(const Tree& t, const AlleleSets& sets, const std::str
                 // everything c stands above, so it carries c's own cutoff flags,
                 // and it is inside the variant only if the edge started inside it.
                 emit(myId, parentId, &ms[i], from, one, {c}, rMin[c], rDesc[r], false);
+                if (wantGeno)
+                    grows.push_back({myId, parentId, from, ms[i].first, ms[i].second, true, -1});
                 parentId = myId;
             } else {
                 const std::vector<ResMut> h = headsOf(c);
@@ -483,12 +620,18 @@ ExampleStats writeExamples(const Tree& t, const AlleleSets& sets, const std::str
                     emit(myId, parentId, &ms[i], from, h, R.children[c], rMin[c], rDesc[c],
                          rIsRoot[c]);
                 }
+                if (wantGeno) {
+                    grows.push_back({myId, parentId, from, ms[i].first, ms[i].second, !h.empty(), c});
+                    gidOfR[c] = myId;
+                }
             }
         }
         wstack.push_back({c, myId, 0, mark});
     }
 
     std::fclose(out);
+
+    if (wantGeno) writeGenotypes(t, R.parent.size(), eidOf, grows, gidOfR, nextId, opt.geno, st);
 
     // The resolved variant root is unique, but a childless node is not written,
     // so the record can still fail to exist. It would take a variant whose root

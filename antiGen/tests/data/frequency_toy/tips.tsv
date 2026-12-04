@@ -1,0 +1,16 @@
+#strain	date	date_decimal	genotype_id	how
+new1	2020-07-02	2020.50137	7	matched
+new2	2020-07-10	2020.52322	9	attached
+new3	2020-08-01	2020.58333	12	matched
+late1	2020-09-01	2020.66803	5	matched
+late2	2020-10-01	2020.75000	6	attached
+late3	2020-10-20	2020.80191	14	attached
+late4	2020-11-05	2020.84563	13	attached
+tipA1	NA	2020.20000	7	backbone
+tipA2	NA	2020.25000	8	backbone
+tipA3	NA	2020.30000	1	backbone
+tipB1	NA	2020.35000	10	backbone
+tipB2	NA	2020.40000	11	backbone
+new3	NA	2020.58000	12	backbone
+late1	NA	2020.67000	5	backbone
+tipC	NA	2020.05000	15	backbone

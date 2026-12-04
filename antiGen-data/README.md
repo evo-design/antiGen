@@ -40,7 +40,8 @@ The options that matter most:
   at or after (the test tree); with one cutoff, `--post-cutoff-edges` writes the test set by
   edge instead, each record listing only its child edges whose sequences below all date after
   it; `--variant BA.2` flags a clade root; `--out-counts` and
-  `--out-variant-counts` write (site × 20) residue count matrices.
+  `--out-variant-counts` write (site × 20) residue count matrices; `--out-genotypes` and
+  `--out-tips` write the genotype tree and each sequence's genotype (below).
 * `--alphabet 20|22|nuc`, `--threads`, `--seed`.
 
 ## Output: the examples file
@@ -61,6 +62,37 @@ MUTATIONS_TO_CHILDREN:
 ```
 
 (This is a record of the toy example's test tree below.) antiGen reads it with `antiGen.load.load_examples`.
+
+## Output: the genotype tree and its sequences
+
+`--out-genotypes <p>` and `--out-tips <p>` (for `sets` and `place`, alongside
+`--out-examples`) write the mutation tree the examples come from, the *childless*
+genotypes included, and which genotype every sequence belongs to. They are written
+from the same resolve/collapse/split pass, so a genotype that has children has
+`genotype_id == EXAMPLE_ID`. Childless genotypes are numbered after them, and a parent's
+id is always below its child's. Under several `--examples-seed`s each seed gets its own
+pair, `<p>.seed<n>`.
+
+```
+#genotype_id  parent_id  mutation  has_children  n_tips  n_backbone  first_tip  last_tip  subtree_first  backbone_date
+5             4          Q,21,R    1             1       1           2020.66803 2020.66803 2020.66803     2020.67000
+```
+
+* `mutation` is from-residue, 0-based position, to-residue, as in the examples file.
+* `n_tips` counts placed sequences (attached or matched). `n_backbone` counts the input
+  tree's own tips.
+* `first_tip`, `last_tip` and `subtree_first` cover placed sequences only. They are
+  decimal years, `NA` if there are none.
+* `backbone_date` is the earliest Nextstrain `num_date` among the tree nodes collapsed
+  into the genotype. That is an inference, not an observation, and `NA` for a split
+  intermediate.
+
+The tips file has one row per sequence: `strain`, ISO `date` (`NA` for a backbone tip),
+`date_decimal`, `genotype_id`, and `how`. `how` is `attached` (placed as a leaf),
+`matched` (counted against an existing node) or `backbone` (an input-tree tip). A
+strain can appear both as a backbone tip and as a placed sequence. The genotype
+frequency model reads these with `antiGen.frequency.data.load` and uses placed
+sequences only (NOTES s202).
 
 **Train and test come from two separate runs.** For a cutoff D:
 
